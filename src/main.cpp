@@ -71,6 +71,8 @@ HandleConnection(TCPSocket clientSocket, TCPSocket authorizerSocket)
             break;
         }
 
+        Logger::log("INFO", "Read " + std::to_string(bytesRead) + " bytes from client socket.");
+
         write(authorizerSocket, boost::asio::buffer(buffer, bytesRead), ec);
         if(ec) {
             Logger::log("ERROR", "Error writing to authorizer socket: " + ec.message());
@@ -82,6 +84,8 @@ HandleConnection(TCPSocket clientSocket, TCPSocket authorizerSocket)
             Logger::log("ERROR", "Error reading from authorizer socket: " + ec.message());
             break;
         }
+
+        Logger::log("INFO", "Read " + std::to_string(bytesRead) + " bytes from authorizer socket.");
 
         write(clientSocket, boost::asio::buffer(buffer, bytesRead), ec);
         if(ec) {
