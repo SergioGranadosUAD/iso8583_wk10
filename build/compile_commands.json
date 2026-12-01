@@ -1,0 +1,7 @@
+[
+{
+  "directory": "/workspace/build",
+  "command": "/usr/bin/g++ -DBOOST_ALL_NO_LIB -I/workspace/include -g -o CMakeFiles/gateway.dir/src/main.cpp.o -c /workspace/src/main.cpp",
+  "file": "/workspace/src/main.cpp"
+}
+]
