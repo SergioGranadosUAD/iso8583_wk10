@@ -77,6 +77,27 @@ public:
 
 private:
     FieldTable fields_;
+
+    // Helper function to parse the length of LLVAR and LLLVAR fields. 
+    // This function reads the length prefix and validates it against the
+    // maximum allowed length.
+    static std::size_t _parse_lvar_length(const std::string& wire,
+                                          std::size_t& offset,
+                                          std::size_t maximum,
+                                          std::size_t length_digits);
+
+    // Helper function to parse individual bitmaps.
+    // This function is called by parse_bitmaps and handles both 
+    // primary and secondary bitmaps.
+    static void _parse_bitmap(const std::string& bitmap, 
+                              PresenceMap& present,
+                              bool& has_secondary,
+                              bool is_secondary);
+
+    // Helper function to parse the MTI (Message Type Indicator).
+    // This function reads exactly four bytes from the wire and updates the offset.
+    static std::string _parse_mti(const std::string& wire,
+                                  std::size_t& offset);
 };
 
 } // namespace payment_gateway
