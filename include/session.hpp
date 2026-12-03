@@ -7,6 +7,8 @@
 namespace payment_gateway {
 namespace asio = boost::asio;
 using tcp = asio::ip::tcp;
+
+class Database;
 class Session : public std::enable_shared_from_this<Session> {
 public:
     Session(asio::io_context& io, tcp::endpoint destination);
@@ -29,6 +31,9 @@ private:
     bool client_eof_ = false;
     bool authorizer_eof_ = false;
     bool stopped_ = false;
+
+
+    std::unique_ptr<Database> database_;
 };
 void serve_client(tcp::socket::native_handle_type fd, tcp::endpoint destination);
 }

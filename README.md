@@ -49,3 +49,16 @@ numeric literals. Use the schema and correlation contract specified in the PDF.
 
 All testing uses synthetic data. Never persist raw ISO messages or full PAN,
 Track 2, PIN blocks or DE55 contents.
+
+## SQL and relational database questions
+1. What is SQL injection? Explain the difference between the SQL statement and its bound parameter values, and why parameterized queries protect against this vulnerability.
+A: SQL injection is a malicious attack where a third party inputs SQL queries through user input in order to manipulate the database. 
+An SQL statement defines the structure of the operations of a query, and the bound parameters provide the data for the query. Parametrized queries ensure that the input is treated as data, instead of an SQL query.
+2. Explain the purpose of a primary key and a foreign key in a relational database. Give an example of how each could be used in a transaction-processing system.
+A: A private key is an unique identifier for every record in a table, ensuring there are no duplicate records for the same identifier. A foreign key is a reference for a primary key in another table, with the purpose of establishing a relationship between records in different tables.
+3. A transaction requires two related database updates, but the second one fails. Explain atomicity and how COMMIT and ROLLBACK preserve a consistent result.
+A: Atomicity means that a transaction must be completed in its entirety, or not executed at all. To achieve this, COMMIT permanently applies all changes after all operations are successful, and ROLLBACK reverses the changes of all the operations after one fails.
+4. Two database clients read the same record and both attempt to update it. What is a lost update? Explain one database-level method of preventing it.
+A:  A lost update is when two clients try to write at the same time at a record, the first one writes and saves, only for the second one to write and save, silently overwriting the first transaction. One way to porevent this is by locking, assuring that only one writer can work on one row at a time, for example using BEGIN IMMEDIATE, which applies a write lock until the changes are commited.
+5. A database contains millions of transaction records. Explain how an index can speed up searches by a transaction reference and date, and identify one cost of maintaining indexes.
+A: An index is a structure that helps the database to locate records faster without having to scan every row in a table. However, there are costs to using indexes, such as requiring additional storage space, and having the need to be updated whenever an operation occurs on a record, which can make writes slower.

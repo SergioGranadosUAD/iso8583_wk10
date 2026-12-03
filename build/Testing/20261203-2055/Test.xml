@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Site BuildName="Linux-g++"
+	BuildStamp="20261203-2055-Experimental"
+	Name="e7db74d1ee65"
+	Generator="ctest-3.25.1"
+	CompilerName="/usr/bin/g++"
+	CompilerVersion="12.2.0"
+	OSName="Linux"
+	Hostname="e7db74d1ee65"
+	OSRelease="6.18.58.1-microsoft-standard-WSL2"
+	OSVersion="#1 SMP PREEMPT_DYNAMIC Tue Oct 27 00:24:11 UTC 2026"
+	OSPlatform="x86_64"
+	Is64Bits="1"
+	VendorString="AuthenticAMD"
+	VendorID="Advanced Micro Devices"
+	FamilyID="26"
+	ModelID="68"
+	ProcessorCacheSize="1024"
+	NumberOfLogicalCPU="16"
+	NumberOfPhysicalCPU="8"
+	TotalVirtualMemory="6144"
+	TotalPhysicalMemory="23585"
+	LogicalProcessorsPerPhysical="2"
+	ProcessorClockFrequency="3792.8"
+	>
+	<Testing>
+		<StartDateTime>Dec 03 22:26 UTC</StartDateTime>
+		<StartTestTime>1796336809</StartTestTime>
+		<TestList/>
+		<EndDateTime>Dec 03 22:26 UTC</EndDateTime>
+		<EndTestTime>1796336809</EndTestTime>
+		<ElapsedMinutes>0</ElapsedMinutes>
+	</Testing>
+</Site>
