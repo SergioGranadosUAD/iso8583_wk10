@@ -1,121 +1,113 @@
 #include "session.hpp"
 #include "logger.hpp"
 #include "iso8583_parser.hpp"
-
-#include "database.hpp"
-#include <charconv>
-#include <cstdlib>
-#include <string_view>
-
 #include <stdexcept>
 #include <string>
 #include <algorithm>
 #include <unistd.h>
+#include <ctime>
+#include <cstdlib>
+#include <cstdint>
+#include <memory>
 namespace payment_gateway {
-// Trim trailing spaces from a string. Return a new string.
-std::string trim_right_spaces(std::string value) {
-    while (!value.empty() && value.back() == ' ') value.pop_back();
-    return value;
+namespace {
+std::string now_utc() {
+    const auto t=std::time(nullptr);
+    std::tm tm{};
+    gmtime_r(&t,&tm);
+    char buffer[32];
+    std::strftime(buffer,sizeof(buffer),"%Y-%m-%dT%H:%M:%SZ",&tm);
+    return buffer;
 }
-
-// Parse a decimal string into an integer. Return true on success.
-bool parse_amount(const std::string& value, std::int64_t& amount) {
-    if (value.empty()) return false;
-    for (char c : value) {
-        if (c < '0' || c > '9') return false;
-    }
-
-    const auto result = std::from_chars(
-        value.data(), value.data() + value.size(), amount);
-    return result.ec == std::errc{} &&
-           result.ptr == value.data() + value.size();
+std::string transaction_date(const std::string& mmdd) {
+    if(mmdd.size()!=4 || mmdd.find_first_not_of("0123456789")!=std::string::npos)
+        throw DatabaseError("invalid transaction date");
+    const int mm=std::stoi(mmdd.substr(0,2)),dd=std::stoi(mmdd.substr(2,2));
+    if(mm<1||mm>12||dd<1||dd>31)throw DatabaseError("invalid transaction date");
+    std::time_t current=std::time(nullptr);
+    std::tm now{};gmtime_r(&current,&now);
+    std::tm candidate=now;
+    candidate.tm_mon=mm-1;candidate.tm_mday=dd;
+    candidate.tm_hour=12;candidate.tm_min=0;candidate.tm_sec=0;
+    candidate.tm_isdst=0;
+    std::time_t timestamp=timegm(&candidate);
+    if(timestamp>current+15552000) candidate.tm_year-=1;
+    else if(timestamp<current-15552000)candidate.tm_year+=1;
+    candidate.tm_hour=12;
+    timestamp=timegm(&candidate);
+    std::tm checked{};gmtime_r(&timestamp,&checked);
+    if(checked.tm_mon!=mm-1||checked.tm_mday!=dd)throw DatabaseError("invalid transaction date");
+    char result[11];std::strftime(result,sizeof(result),"%Y-%m-%d",&checked);
+    return result;
 }
-
-// Persist the request message into the database. Only store if the MTI is
-// one of the supported types and the required fields are present.
-void persist_request(Database& database, const ParsedMessage& message) {
-    const char* operation = nullptr;
-    if (message.mti == "0100") operation = "AUTHORIZATION";
-    else if (message.mti == "0200") operation = "PURCHASE";
-    else if (message.mti == "0220") operation = "ADVICE";
-    else if (message.mti == "0420") operation = "REVERSAL";
-    else return;
-
-    if (!message.present[11] || !message.present[13] ||
-        !message.present[37]) {
-        return;
-    }
-
-    auto statement = database.prepare(
-        "INSERT INTO transactions "
-        "(stan, rrn, transaction_date, cardholder_ref, merchant_ref, "
-        "operation, amount_minor, currency, status, outcome_code, "
-        "created_at, completed_at) "
-        "VALUES (:stan, :rrn, :day, NULL, :merchant, :operation, :amount, "
-        ":currency, 'PENDING', NULL, "
-        "strftime('%Y-%m-%dT%H:%M:%fZ','now'), NULL)");
-
-    statement.bind(":stan", message.fields[11]);
-    statement.bind(":rrn", message.fields[37]);
-    statement.bind(":day", message.fields[13]);
-    statement.bind(":operation", operation);
-
-    if (message.present[42]) {
-        const auto merchant = trim_right_spaces(message.fields[42]);
-        statement.bind(":merchant", merchant);
-    } else {
-        statement.bind_null(
-            sqlite3_bind_parameter_index(nullptr, "")); // Replace as noted below.
-    }
-
-    std::int64_t amount = 0;
-    if (message.present[4] && parse_amount(message.fields[4], amount)) {
-        statement.bind(":amount", amount);
-    } else {
-        statement.bind_null(
-            sqlite3_bind_parameter_index(nullptr, "")); // Replace as noted below.
-    }
-
-    if (message.present[49]) {
-        statement.bind(":currency", message.fields[49]);
-    } else {
-        statement.bind_null(
-            sqlite3_bind_parameter_index(nullptr, "")); // Replace as noted below.
-    }
-
-    statement.step();
+std::string right_trim(std::string v) {
+    while(!v.empty() && v.back()==' ')v.pop_back();
+    return v;
 }
-
-// Persist the response message into the database. Only store if the MTI is
-// one of the supported types and the required fields are present.
-void persist_response(Database& database, const ParsedMessage& message) {
-    if ((message.mti != "0110" && message.mti != "0210" &&
-         message.mti != "0230" && message.mti != "0430") ||
-        !message.present[11] || !message.present[13] ||
-        !message.present[37] || !message.present[39]) {
-        return;
+}
+void Session::record_transaction(const ParsedMessage& msg, const char* direction) {
+    if(!database_)return;
+    static constexpr struct {const char* req;const char* response;const char* op;} types[]={
+        {"0100","0110","AUTHORIZATION"},
+        {"0200","0210","FINANCIAL"},
+        {"0220","0230","ADVICE"},
+        {"0420","0430","REVERSAL"}
+    };
+    const bool is_request=std::string(direction)=="request";
+    const char* operation=nullptr;
+    for(const auto& type:types){
+        if(msg.mti==(is_request?type.req:type.response)) {operation=type.op;break;}
     }
-
-    const auto& outcome = message.fields[39];
-    const auto status = outcome == "00" ? "APPROVED" : "DECLINED";
-
-    auto statement = database.prepare(
-        "UPDATE transactions "
-        "SET outcome_code = :outcome, status = :status, "
-        "completed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') "
-        "WHERE id = ("
-        "  SELECT id FROM transactions "
-        "  WHERE stan = :stan AND rrn = :rrn "
-        "    AND transaction_date = :day AND status = 'PENDING' "
-        "  ORDER BY id DESC LIMIT 1"
-        ")");
-
-    statement.bind(":outcome", outcome);
-    statement.bind(":status", status);
-    statement.bind(":stan", message.fields[11]);
-    statement.bind(":rrn", message.fields[37]);
-    statement.bind(":day", message.fields[13]);
-    statement.step();
+    if(!operation)return;
+    if(!msg.present[11]||!msg.present[37]||!msg.present[13])return;
+    const std::string& stan=msg.fields[11];
+    const std::string& rrn=msg.fields[37];
+    const std::string day=transaction_date(msg.fields[13]);
+    auto tx=database_->begin_transaction();
+    if(is_request){
+        auto existing=database_->prepare(
+            "SELECT id FROM transactions WHERE stan=:stan AND rrn=:rrn "
+            "AND transaction_date=:day AND operation=:operation LIMIT 1");
+        existing.bind(":stan",std::string_view(stan));
+        existing.bind(":rrn",std::string_view(rrn));
+        existing.bind(":day",std::string_view(day));
+        existing.bind(":operation",std::string_view(operation));
+        if(existing.step()) {tx.commit();return;}
+        if(!msg.present[4])return;
+        const auto amount=static_cast<std::int64_t>(std::stoll(msg.fields[4]));
+        auto insert=database_->prepare(
+            "INSERT INTO transactions(stan,rrn,transaction_date,cardholder_ref,merchant_ref,"
+            "operation,amount_minor,currency,status,outcome_code,created_at,completed_at) "
+            "VALUES(:stan,:rrn,:day,NULL,:merchant,:op,:amount,:currency,'PENDING',NULL,:created,NULL)");
+        insert.bind(":stan",std::string_view(stan));
+        insert.bind(":rrn",std::string_view(rrn));
+        insert.bind(":day",std::string_view(day));
+        insert.bind(":merchant",std::string_view(msg.present[42]?right_trim(msg.fields[42]):""));
+        insert.bind(":op",std::string_view(operation));
+        insert.bind(":amount",amount);
+        insert.bind(":currency",std::string_view(msg.present[49]?msg.fields[49]:""));
+        const std::string received=now_utc();
+        insert.bind(":created",std::string_view(received));
+        (void)insert.step();
+    } else {
+        if(!msg.present[39])return;
+        auto update=database_->prepare(
+            "UPDATE transactions SET status=:status, outcome_code=:code,completed_at=:completed "
+            "WHERE id=(SELECT id FROM transactions WHERE stan=:stan AND rrn=:rrn "
+            "AND transaction_date=:day AND operation=:operation ORDER BY id DESC LIMIT 1) "
+            "AND status='PENDING'");
+        const std::string status=msg.fields[39]=="00"?"APPROVED":"DECLINED";
+        update.bind(":status",std::string_view(status));
+        update.bind(":code",std::string_view(msg.fields[39]));
+        const std::string completed=now_utc();
+        update.bind(":completed",std::string_view(completed));
+        update.bind(":stan",std::string_view(stan));
+        update.bind(":rrn",std::string_view(rrn));
+        update.bind(":day",std::string_view(day));
+        update.bind(":operation",std::string_view(operation));
+        (void)update.step();
+    }
+    tx.commit();
 }
 
 void Session::observe_frames(std::string& pending,const char* data,std::size_t size,const char* direction) {
@@ -136,20 +128,8 @@ void Session::observe_frames(std::string& pending,const char* data,std::size_t s
             // Read ISO8583_DB_PATH (same file across workers), own a per-worker
             // Database, and correlate by STAN + RRN + transaction_date.
             // Never block forwarding on SQLite failure or log sensitive fields.
-
-            // Persist the request or response message into the database if available
-            if (database_) {
-                try {
-                    if (std::string_view(direction) == "request") {
-                        persist_request(*database_, message);
-                    } else {
-                        persist_response(*database_, message);
-                    }
-                } catch (const DatabaseError& error) {
-                    log(std::string("SQLite persistence failed: ") + error.what());
-                }
-            }
-
+            try { record_transaction(message,direction); }
+            catch(const std::exception& error){log(std::string("Database persistence failed: ")+error.what());}
             const auto count=std::count(message.present.begin(),message.present.end(),true);
             log(std::string(direction)+" ISO8583 MTI="+message.mti+" fields="+std::to_string(count));
         } catch(const ParseError& error) {log(std::string(direction)+" unparsed ISO8583 frame: "+error.what());}
@@ -157,18 +137,11 @@ void Session::observe_frames(std::string& pending,const char* data,std::size_t s
     }
 }
 Session::Session(asio::io_context& io,tcp::endpoint destination)
-    : client_(io),authorizer_(io),destination_(destination) 
-{
-    const char* path = std::getenv("ISO8583_DB_PATH");
-    if (path == nullptr || *path == '\0') {
-        log("SQLite persistence disabled: ISO8583_DB_PATH is not set");
-        return;
-    }
-
-    try {
-        database_ = std::make_unique<Database>(path);
-    } catch (const DatabaseError& error) {
-        log(std::string("SQLite persistence unavailable: ") + error.what());
+    : client_(io),authorizer_(io),destination_(destination) {
+    const char* path=std::getenv("ISO8583_DB_PATH");
+    if(path && *path) {
+        try {database_=std::make_unique<Database>(path);}
+        catch(const std::exception& error){log(std::string("Database unavailable: ")+error.what());}
     }
 }
 tcp::socket& Session::client(){return client_;}
