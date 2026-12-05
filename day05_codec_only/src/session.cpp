@@ -45,7 +45,7 @@ std::string right_trim(std::string v) {
     return v;
 }
 }
-void Session::record_transaction(const ParsedMessage& msg, const char* direction) {
+void Session::record_transaction(const ParsedMessage& msg, const char* direction, int* response_code) {
     if(!database_)return;
     static constexpr struct {const char* req;const char* response;const char* op;} types[]={
         {"0100","0110","AUTHORIZATION"},
@@ -78,7 +78,23 @@ void Session::record_transaction(const ParsedMessage& msg, const char* direction
         auto insert=database_->prepare(
             "INSERT INTO transactions(stan,rrn,transaction_date,cardholder_ref,merchant_ref,"
             "operation,amount_minor,currency,status,outcome_code,created_at,completed_at) "
-            "VALUES(:stan,:rrn,:day,NULL,:merchant,:op,:amount,:currency,'PENDING',NULL,:created,NULL)");
+            "VALUES(:stan,:rrn,:day,NULL,:merchant,:op,:amount,:currency,:status,:outcome_code,:created,:completed_at)");
+        
+        // Determine the status and outcome code based on the response code
+        std::string status = "PENDING";
+        std::string outcome_code = "NULL";
+        std::string completed_at = "NULL";
+        if(response_code) {
+            if(*response_code != 0) {
+                status = "DECLINED";
+                outcome_code = std::to_string(*response_code);
+                if(outcome_code.size() == 1) {
+                    outcome_code.insert(outcome_code.begin(), '0');
+                }
+                completed_at = now_utc();
+            }
+        }
+
         insert.bind(":stan",std::string_view(stan));
         insert.bind(":rrn",std::string_view(rrn));
         insert.bind(":day",std::string_view(day));
@@ -86,6 +102,9 @@ void Session::record_transaction(const ParsedMessage& msg, const char* direction
         insert.bind(":op",std::string_view(operation));
         insert.bind(":amount",amount);
         insert.bind(":currency",std::string_view(msg.present[49]?msg.fields[49]:""));
+        insert.bind(":outcome_code",std::string_view(outcome_code));
+        insert.bind(":status",std::string_view(status));
+        insert.bind(":completed_at",std::string_view(completed_at));
         const std::string received=now_utc();
         insert.bind(":created",std::string_view(received));
         (void)insert.step();
@@ -110,7 +129,7 @@ void Session::record_transaction(const ParsedMessage& msg, const char* direction
     tx.commit();
 }
 
-void Session::observe_frames(std::string& pending,const char* data,std::size_t size,const char* direction) {
+void Session::observe_frames(std::string& pending,const char* data,std::size_t size,const char* direction, std::vector<FrameDecision>* decisions) {
     constexpr std::size_t header_size=2;
     constexpr std::size_t max_frame_size=65535;
     pending.append(data,size);
@@ -128,16 +147,176 @@ void Session::observe_frames(std::string& pending,const char* data,std::size_t s
             // Read ISO8583_DB_PATH (same file across workers), own a per-worker
             // Database, and correlate by STAN + RRN + transaction_date.
             // Never block forwarding on SQLite failure or log sensitive fields.
-            try { record_transaction(message,direction); }
+
+            // Record the transaction time
+            const auto received_at = std::chrono::steady_clock::now();
+
+            // Make policy checks
+            int rc = verify_policy(message);
+
+            try { record_transaction(message,direction,&rc); }
             catch(const std::exception& error){log(std::string("Database persistence failed: ")+error.what());}
             const auto count=std::count(message.present.begin(),message.present.end(),true);
             log(std::string(direction)+" ISO8583 MTI="+message.mti+" fields="+std::to_string(count));
+
+            // Store the decision for later processing
+            if(decisions) {
+                decisions->push_back({pending.substr(0, header_size + length), message, rc, received_at});
+            }
+
         } catch(const ParseError& error) {log(std::string(direction)+" unparsed ISO8583 frame: "+error.what());}
         pending.erase(0,header_size+length);
     }
 }
-Session::Session(asio::io_context& io,tcp::endpoint destination)
-    : client_(io),authorizer_(io),destination_(destination) {
+int Session::verify_policy(const ParsedMessage &msg)
+{
+    constexpr int max_amount = 1000000; // 10,000.00 in minor units
+
+    if(msg.mti != "0100" && msg.mti != "0200") {
+        // Only apply policy checks to authorization requests (MTI 0100) and financial requests (MTI 0200)
+        return 0; // No policy violation
+    }
+
+    // Check for the presence of required fields: DE4 (Amount), DE2 (PAN), and DE42 (Merchant Identifier)
+    if (!msg.present[4] || !msg.present[2] || !msg.present[42]) {
+        return 30;
+    }
+
+    // Verify that the message complies with maximum amount policy.
+    const int amount = std::stoi(msg.fields[4]);
+    if (amount >= max_amount) {
+        log("Policy violation: amount exceeds maximum limit");
+        // RC 61: "Transaction amount exceeds the maximum allowed limit"
+        return 61;
+    }
+
+    // Verify that the PAN is valid using the Luhn algorithm.
+    const std::string& pan = msg.fields[2];
+    int sum = 0;
+    bool alternate = false;
+    for (int i = static_cast<int>(pan.length()) - 1; i >= 0; --i) {
+        int digit = pan[i] - '0';
+        if (alternate) {
+            digit *= 2;
+            if (digit > 9) {
+                digit -= 9;
+            }
+        }
+        sum += digit;
+        alternate = !alternate;
+    }
+    if (sum % 10 != 0) {
+        log("Policy violation: invalid PAN (Luhn check failed)");
+        // RC 14: "Invalid card number"
+        return 14;
+    }
+
+    // Verify that the merchant identifier is in the allowed list.
+    const std::string& merchant_ref = msg.fields[42];
+    // Find the merchant_id in authorized_merchants, read from the database.
+    if(database_ ) {
+        auto stmt = database_->prepare("SELECT COUNT(*) FROM authorized_merchants WHERE merchant_ref = :merchant_ref");
+        stmt.bind(":merchant_ref", std::string_view(merchant_ref));
+        if (stmt.step()) {
+            int64_t count = stmt.column_int64(0);
+            if (count == 0) {
+                log("Policy violation: unauthorized merchant identifier");
+                // RC 03: "Invalid merchant identifier"
+                return 03;
+            }
+        } else {
+            log("Database error while verifying merchant identifier");
+            // RC 96: "System malfunction"
+            return 96;
+        }
+    } else {
+        log("Database unavailable for merchant verification");
+        // RC 96: "System malfunction"
+        return 96;
+    }
+
+    // If all checks pass, return 0 indicating no policy violation.
+    return 0;
+}
+void Session::queue_to_authorizer(const std::string &data)
+{
+    to_authorizer_queue_.push_back(std::move(data));
+    write_next_to_authorizer();
+}
+
+void Session::write_next_to_authorizer()
+{
+    if (stopped_ || writing_authorizer_ || to_authorizer_queue_.empty()) return;
+
+    writing_authorizer_ = true;
+    auto self = shared_from_this();
+    asio::async_write(authorizer_, asio::buffer(to_authorizer_queue_.front()),
+        [self](const boost::system::error_code& error, std::size_t) {
+            self->writing_authorizer_ = false;
+            if (error) {
+                self->stop();
+                return;
+            }
+            self->to_authorizer_queue_.pop_front();
+            self->write_next_to_authorizer();
+        });
+}
+
+void Session::queue_to_client(const std::string &data)
+{
+    to_client_queue_.push_back(std::move(data));
+    write_next_to_client();
+}
+
+void Session::write_next_to_client()
+{
+    if (stopped_ || writing_client_ || to_client_queue_.empty()) return;
+
+    writing_client_ = true;
+    auto self = shared_from_this();
+    asio::async_write(client_, asio::buffer(to_client_queue_.front()),
+        [self](const boost::system::error_code& error, std::size_t) {
+            self->writing_client_ = false;
+            if (error) {
+                self->stop();
+                return;
+            }
+            self->to_client_queue_.pop_front();
+            self->write_next_to_client();
+        });
+}
+
+std::string Session::make_local_response(const FrameDecision &decision)
+{
+    static const Iso8583Parser parser{};
+    ParsedMessage response = decision.message;
+
+    if (response.mti == "0100") response.mti = "0110";
+    else if (response.mti == "0200") response.mti = "0210";
+    else throw ComposeError("unsupported local-decline MTI");
+
+    response.present[39] = true;
+    response.fields[39] = std::to_string(decision.response_code);
+    if (response.fields[39].size() == 1) {
+        response.fields[39].insert(response.fields[39].begin(), '0');
+    }
+
+    const auto payload = parser.compose(response);
+    if (payload.empty() || payload.size() > 65535) {
+        throw ComposeError("response payload size out of range");
+    }
+
+    std::string frame;
+    frame.reserve(payload.size() + 2);
+    frame.push_back(static_cast<char>((payload.size() >> 8) & 0xff));
+    frame.push_back(static_cast<char>(payload.size() & 0xff));
+    frame += payload;
+    return frame;
+}
+
+Session::Session(asio::io_context &io, tcp::endpoint destination)
+    : client_(io), authorizer_(io), destination_(destination)
+{
     const char* path=std::getenv("ISO8583_DB_PATH");
     if(path && *path) {
         try {database_=std::make_unique<Database>(path);}
@@ -158,11 +337,29 @@ void Session::read_client() {
         if(error==asio::error::eof){self->client_eof_=true;self->half_close(self->authorizer_);self->finish_if_done();}
         else if(error){self->stop();}
         else {
-            self->observe_frames(self->pending_requests_,self->to_authorizer_.data(),bytes,"request");
-            asio::async_write(self->authorizer_,asio::buffer(self->to_authorizer_.data(),bytes),[self](const boost::system::error_code& write_error,std::size_t){
-                if(write_error)self->stop();
-                else if(!self->stopped_)self->read_client();
-            });
+            // Process the incoming data and determine if it should be forwarded to the authorizer
+            std::vector<FrameDecision> decisions;
+            self->observe_frames(self->pending_requests_,self->to_authorizer_.data(),bytes,"request", &decisions);
+
+            for (const auto& decision : decisions) {
+                if (decision.response_code == 0) {
+                    self->queue_to_authorizer(decision.original_frame); // Preserve exact request bytes
+                } else {
+                    auto response = self->make_local_response(decision);
+                    self->queue_to_client(response);
+
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - decision.received_at).count();
+
+                    log("request outcome = local_decline code = " +
+                        std::to_string(decision.response_code) +
+                        " latency_ms=" + std::to_string(elapsed));
+                }
+            }
+
+            if (!self->stopped_) {
+                self->read_client();
+            }
         }
     });
 }
@@ -173,6 +370,7 @@ void Session::read_authorizer() {
         if(error==asio::error::eof){self->authorizer_eof_=true;self->half_close(self->client_);self->finish_if_done();}
         else if(error){self->stop();}
         else {
+            // No need to decide if a message is sent from the authorizer.
             self->observe_frames(self->pending_responses_,self->to_client_.data(),bytes,"response");
             asio::async_write(self->client_,asio::buffer(self->to_client_.data(),bytes),[self](const boost::system::error_code& write_error,std::size_t){
                 if(write_error)self->stop();
