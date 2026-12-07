@@ -1,4 +1,4 @@
 {
-    "cmake.sourceDirectory": "/workspace/day05_codec_only",
-    "cmake.buildDirectory": "/workspace/day05_codec_only/build"
+    "cmake.sourceDirectory": "/workspace/gateway",
+    "cmake.buildDirectory": "/workspace/gateway/build"
 }

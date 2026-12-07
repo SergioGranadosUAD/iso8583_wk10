@@ -1,29 +1,31 @@
-# Day 5 public gateway tests
+# Week 11 — Day 1: Debugging Fundamentals
 
-Run these tests from the package's `student/` directory.
-The script reuses the Python standard-library network/SQLite fixture in
-`day05_codec_only/tests/public/test_persistence.py`.
+## Contents
 
-Build your gateway and run:
+- `gateway/` — C++17 ISO 8583 gateway, CMake configuration, SQLite schema, and parser unit tests.
+- `lecture/` — GDB lecture slides (PPTX).
+- `worksheet/` — exercise instructions and five theory questions (PDF).
+- `week11/day01/test_acceptance.py` — public integration tests.
 
-    python3 public_tests/test_day05_gateway.py \
-      --gateway ./day05_codec_only/build/gateway
+## Prerequisites
 
-Run one scenario with `--case amount`, `--case luhn`, `--case merchant`,
-`--case allowed`, `--case fragments`, `--case precedence`, `--case missing`,
-or `--case bad_bitmap`.
+Linux or the course development container with C++17, CMake, Boost headers, SQLite3 development files, Python 3 and GDB.
 
-The tests create temporary databases and loopback sockets. They do not
-modify a student's existing transactions database.
+## Build
 
-## Questions
-1. Why can a gateway reject a request locally while an upstream authorization remains necessary for allowed requests?
-A: Because the gateway has to validate the input, and if there is invalid input, such has an invalid PAN or an unmet business rule, the request should be rejected locally, to save the authorizer from having to process invalid requests. However, the gateway is NOT the authorizer, so it still needs to forward the valid requests to the authorizer and send back the decision to the client.
-2. Explain how backpressure differs from a transaction policy check.
-A: Because backpressure is the protection of the system against work that comes up faster than it can be processed. This means that it is about resources, not about business rules.
-3. Why should policy evaluation return an explicit result and reason instead of mixing database writes into every rule?
-A: Because this avoids duplicate writes, unclear ordering and hidden dependencies. This makes every decision auditable.
-4. What is the risk of treating an SQL lookup failure as “merchant not registered”?
-A: Because it hides an outage, creating a wrong record for a transaction and difficulting any investigation into what could be wrong.
-5. Why is a monotonic clock preferable to wall-clock time when measuring gateway latency?
-A: Because monotonic clocks always go forward, being precise, meanwhile a wall clock can be adjusted at any time during the program execution, which can cause jumps in the time, or even negative time.
+```bash
+cmake -S gateway -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j2
+ctest --test-dir build --output-on-failure
+```
+
+## Public acceptance tests
+
+```bash
+python3 week11/day01/test_acceptance.py build/gateway gateway/schema.sql --scenario normal
+python3 week11/day01/test_acceptance.py build/gateway gateway/schema.sql --scenario local
+```
+
+One of the acceptance scenarios is intentionally failing in the starting version. Do not modify the provided tests to force a passing result. Follow the worksheet instructions and submit the corrected source with `DEBUG_REPORT.md`.
+
+No remote repository or cloud service is required to run this project.
