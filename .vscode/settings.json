@@ -1,4 +1,4 @@
 {
     "cmake.sourceDirectory": "/workspace/gateway",
-    "cmake.buildDirectory": "/workspace/gateway/build"
+    "cmake.buildDirectory": "/workspace/build"
 }

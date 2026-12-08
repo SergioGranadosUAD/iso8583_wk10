@@ -1,0 +1,26 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Debug gateway through acceptance test",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "/usr/local/bin/python3",
+      "args": [
+        "${workspaceFolder}/week11/day01/test_acceptance.py",
+        "${workspaceFolder}/build/gateway",
+        "${workspaceFolder}/gateway/schema.sql",
+        "--scenario",
+        "local"
+      ],
+      "cwd": "${workspaceFolder}",
+      "MIMode": "gdb",
+      "miDebuggerPath": "/usr/bin/gdb",
+      "setupCommands": [
+        { "text": "set follow-fork-mode child" },
+        { "text": "set breakpoint pending on" },
+        { "text": "handle SIGTERM nostop noprint pass" }
+      ]
+    }
+  ]
+}
